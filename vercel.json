@@ -1,4 +1,10 @@
 
 {
-  "version": 2
+  "version": 2,
+  "rewrites": [
+    {
+      "source": "/api/admin",
+      "destination": "https://zuckerbots-api.duckdns.org:40592/api/admin"
+    }
+  ]
 }
