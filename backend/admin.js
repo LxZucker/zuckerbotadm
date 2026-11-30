@@ -247,6 +247,36 @@ module.exports = async (req, res) => {
     return res.status(200).json({ success: true });
   }
 
+  // DOWNLOAD TEMPORÁRIO ASSINADO
+  if (action === "download_release" && req.method === "GET") {
+    try {
+      const parts = String(req.query?.token || "").split(".");
+      if (parts.length !== 2) return res.status(401).json({error:"Link inválido."});
+      const [payload, signature] = parts;
+      if (!safeEqual(signature, sign(payload, secret)))
+        return res.status(401).json({error:"Assinatura inválida."});
+      const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+      if (!data.exp || data.exp < Date.now() ||
+          !safeReleasePath(data.version, data.storagePath) ||
+          !/^[a-f0-9]{64}$/i.test(String(data.sha256 || "")) ||
+          !Number.isSafeInteger(data.packageSize) ||
+          data.packageSize < 1 || data.packageSize > MAX_RELEASE_SIZE)
+        return res.status(401).json({error:"Link expirado ou inválido."});
+      const buffer = await getReleaseFile({
+        version:data.version, storage_path:data.storagePath,
+        sha256:data.sha256, package_size:data.packageSize
+      });
+      res.setHeader("Content-Type","application/zip");
+      res.setHeader("Content-Length",String(buffer.length));
+      res.setHeader("Content-Disposition",`attachment; filename="zuckerbots-${data.version}.zip"`);
+      res.setHeader("Cache-Control","no-store");
+      return res.status(200).end(buffer);
+    } catch (error) {
+      console.error("[RELEASE DOWNLOAD]",error.message);
+      return res.status(400).json({error:"Não foi possível validar o pacote."});
+    }
+  }
+
   // AUTENTICAÇÃO
   if (action === "auth" && req.method === "GET") {
     const session = verifySession(req, secret);
