@@ -1,4 +1,3 @@
-
 async function api(action, method = "GET", data = {}) {
   const options = {
     method,
@@ -142,6 +141,7 @@ function makeEmptyState(message) {
   empty.textContent = message;
   return empty;
 }
+
 
 // ==========================================
 // CARREGAR VERSÕES
@@ -377,32 +377,33 @@ const refreshReleasesButton =
 
 if (refreshReleasesButton) {
   refreshReleasesButton.addEventListener("click", loadReleases);
-                                }
-          
+}
+
+// ==========================================
+// TESTE DA CONEXÃO COM O SERVIDOR
+// ==========================================
+
 async function checkReleaseCompatibility() {
   const status = document.getElementById("release-compatibility-status");
   if (!status) return;
 
   status.style.color = "#aeb4bf";
-  status.textContent =
-    "Verificando se painel e agentes usam o mesmo projeto Supabase...";
+  status.textContent = "Verificando conexão com o servidor e PostgreSQL...";
 
   try {
-    const result = await api("supabase_test");
+    const result = await api("server_test");
 
-    if (result.agentProjectMatch) {
+    if (result.success) {
       status.style.color = "#19e68c";
       status.textContent =
-        `Conexão correta: painel e agentes usam o mesmo Supabase (${result.projectRef}).`;
+        `✓ Servidor conectado ao banco PostgreSQL (${result.database || "zuckerbots"}).`;
     } else {
-      status.style.color = "#ff747d";
-      status.textContent =
-        `ERRO DE INTEGRAÇÃO: o painel usa ${result.projectRef}, mas os agentes consultam ${result.agentProjectRef}. Ajuste SUPABASE_URL nas variáveis da Vercel do painel administrativo.`;
+      throw new Error(result.error || "Falha na conexão.");
     }
   } catch (error) {
     status.style.color = "#ff747d";
     status.textContent =
-      `Não foi possível validar o Supabase: ${error.message}`;
+      `Falha na conexão com o servidor: ${error.message}`;
   }
 }
 
@@ -481,37 +482,30 @@ if (releaseForm) {
 
     try {
       message.style.color = "#aeb4bf";
-      message.textContent = "Preparando armazenamento seguro...";
-      button.textContent = "PREPARANDO ENVIO...";
-
-      const upload = await api("create_upload", "POST", {
-        version,
-        fileName: file.name,
-        fileSize: file.size
-      });
-
-      message.textContent = "Enviando pacote diretamente ao Supabase...";
+      message.textContent = "Enviando pacote para o servidor...";
       button.textContent = "ENVIANDO PACOTE...";
 
-      // Não ler o File no navegador: no Android isso pode falhar com NotReadableError.
-      // O próprio fetch transmite o Blob; o servidor calcula SHA-256 após o upload.
-      const uploadResponse = await fetch(upload.signedUrl, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/zip",
-          "x-upsert": "false"
-        },
-        body: file,
+      const formData = new FormData();
+      formData.append("action", "create_upload");
+      formData.append("version", version);
+      formData.append("file", file);
+
+      const uploadResponse = await fetch("/api/admin", {
+        method: "POST",
+        credentials: "same-origin",
+        body: formData,
         cache: "no-store"
       });
 
-      if (!uploadResponse.ok) {
-        const errorText = await uploadResponse.text();
-        console.error("[UPLOAD]", errorText);
-        throw new Error("Falha no envio do ZIP ao Supabase.");
+      const upload = await uploadResponse.json();
+
+      if (!uploadResponse.ok || !upload.success) {
+        throw new Error(
+          upload.error || "Não foi possível enviar o pacote."
+        );
       }
 
-      message.textContent = "Verificando ZIP e calculando SHA-256 no servidor...";
+      message.textContent = "Pacote recebido. Salvando rascunho...";
       button.textContent = "SALVANDO RASCUNHO...";
 
       await api("save_release", "POST", {
@@ -860,4 +854,4 @@ if (refreshUpdateReportsButton) {
     "click",
     loadUpdateReports
   );
-  }
+}
