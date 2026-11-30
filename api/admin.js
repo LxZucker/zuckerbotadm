@@ -1,11 +1,18 @@
 
 const crypto = require("crypto");
-const { getAccountAccessById, getAccountAccessForUser, updateAccountControl } = require("../account-access");
+const fs = require("fs");
+const path = require("path");
+const db = require("../db");
+const {
+  getAccountAccessById,
+  updateAccountControl
+} = require("../account-access");
 
-const BUCKET = "zuckerbots-releases";
-const CORE_PREFIX = "core/";
-const MAX_CORE_FILE_SIZE = 2 * 1024 * 1024;
-const AGENT_SUPABASE_PROJECT_REF = "khkjlodngoahevxkxswj";
+const STORAGE_ROOT = "/home/zucker/zuckerbotadm-storage";
+const RELEASES_DIR = path.join(STORAGE_ROOT, "releases");
+const CORE_DIR = path.join(STORAGE_ROOT, "core");
+const MAX_RELEASE_SIZE = 50 * 1024 * 1024;
+const MAX_CORE_SIZE = 2 * 1024 * 1024;
 
 function safeEqual(a, b) {
   const x = Buffer.from(String(a));
@@ -18,13 +25,12 @@ function sign(payload, secret) {
 }
 
 function getCookie(req, name) {
-  const cookies = (req.headers.cookie || "").split(";");
-  for (const item of cookies) {
-    const separator = item.indexOf("=");
-    if (separator < 0) continue;
-    const key = item.slice(0, separator).trim();
-    const value = item.slice(separator + 1).trim();
-    if (key === name) return value;
+  for (const item of String(req.headers.cookie || "").split(";")) {
+    const i = item.indexOf("=");
+    if (i < 0) continue;
+    if (item.slice(0, i).trim() === name) {
+      return item.slice(i + 1).trim();
+    }
   }
   return null;
 }
@@ -37,196 +43,168 @@ function verifySession(req, secret) {
   if (parts.length !== 2) return null;
 
   const [payload, signature] = parts;
-  const expected = sign(payload, secret);
-  if (!safeEqual(signature, expected)) return null;
+  if (!safeEqual(signature, sign(payload, secret))) return null;
 
   try {
-    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const data = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    );
+
     if (
       !data.user ||
       !data.exp ||
       data.exp < Date.now() ||
       data.user !== process.env.ADMIN_USERNAME
     ) return null;
+
     return data;
   } catch {
     return null;
   }
 }
 
-function supabaseBaseUrl() {
-  const value = String(process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  if (!value) throw new Error("SUPABASE_URL não configurada.");
-
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error("SUPABASE_URL inválida.");
-  }
-
-  if (parsed.protocol !== "https:" || !parsed.hostname.endsWith(".supabase.co")) {
-    throw new Error("SUPABASE_URL deve apontar para um projeto Supabase HTTPS.");
-  }
-
-  return `${parsed.protocol}//${parsed.host}`;
-}
-
-function supabaseProjectRef() {
-  return new URL(supabaseBaseUrl()).hostname.split(".")[0];
-}
-
-function assertAgentSupabaseProject() {
-  const actual = supabaseProjectRef();
-  if (actual !== AGENT_SUPABASE_PROJECT_REF) {
-    const error = new Error(
-      `O painel administrativo está conectado ao projeto Supabase ${actual}, mas os agentes consultam ${AGENT_SUPABASE_PROJECT_REF}. Configure SUPABASE_URL no Vercel Admin para o mesmo projeto usado pelo site cliente.`
-    );
-    error.code = "SUPABASE_PROJECT_MISMATCH";
-    throw error;
-  }
-  return actual;
-}
-
-async function supabaseRequest(path, options = {}) {
-  const url = supabaseBaseUrl();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!key) throw new Error("SUPABASE_SERVICE_ROLE_KEY não configurada.");
-
-  return fetch(`${url}${path}`, {
-    ...options,
-    headers: {
-      apikey: key,
-      Authorization: `Bearer ${key}`,
-      ...(options.headers || {})
-    }
-  });
-}
-
-async function verifyReleaseObject(version, storagePath, expectedSize) {
-  assertAgentSupabaseProject();
-
-  if (
-    typeof storagePath !== "string" ||
-    !new RegExp(`^releases/${version}/[a-f0-9-]{36}\\.zip$`, "i").test(storagePath)
-  ) {
-    throw new Error("O caminho do pacote não corresponde à versão publicada.");
-  }
-
-  const response = await supabaseRequest(
-    `/storage/v1/object/${BUCKET}/${storagePathUrl(storagePath)}`,
-    { method: "GET", signal: AbortSignal.timeout(60000) }
-  );
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`Não foi possível ler o ZIP armazenado (HTTP ${response.status}). ${detail.slice(0, 240)}`);
-  }
-
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (!bytes.length || bytes.length !== Number(expectedSize)) {
-    throw new Error(`Tamanho do ZIP no Storage não confere (${bytes.length}/${expectedSize} bytes).`);
-  }
-  if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
-    throw new Error("O arquivo enviado não possui uma assinatura ZIP válida.");
-  }
-
-  return {
-    projectRef: supabaseProjectRef(),
-    size: bytes.length,
-    sha256: crypto.createHash("sha256").update(bytes).digest("hex")
-  };
-}
-
 function safeCorePath(value) {
   if (typeof value !== "string") return null;
-  const path = value.trim();
+
+  const filePath = value.trim();
 
   if (
-    !path ||
-    path.length > 180 ||
-    path.startsWith("/") ||
-    path.includes("\\") ||
-    !/^[a-zA-Z0-9._/-]+$/.test(path)
+    !filePath ||
+    filePath.length > 180 ||
+    filePath.startsWith("/") ||
+    filePath.includes("\\") ||
+    !/^[a-zA-Z0-9._/-]+$/.test(filePath)
   ) return null;
 
-  const parts = path.split("/");
-  if (parts.some(part => !part || part === "." || part === "..")) return null;
+  const parts = filePath.split("/");
+  if (parts.some(p => !p || p === "." || p === "..")) return null;
 
-  const allowedExtensions = [
+  const allowed = [
     ".js", ".cjs", ".mjs", ".json",
     ".html", ".css", ".md", ".txt"
   ];
 
-  const extension = path.slice(path.lastIndexOf(".")).toLowerCase();
-  if (!allowedExtensions.includes(extension)) return null;
-  return path;
+  const ext = path.extname(filePath).toLowerCase();
+  return allowed.includes(ext) ? filePath : null;
 }
 
-function storagePathUrl(path) {
-  return path.split("/").map(encodeURIComponent).join("/");
+function safeReleasePath(version, storagePath) {
+  return (
+    typeof version === "string" &&
+    /^\d+\.\d+\.\d+$/.test(version) &&
+    typeof storagePath === "string" &&
+    new RegExp(
+      `^releases/${version}/[a-f0-9-]{36}\\.zip$`,
+      "i"
+    ).test(storagePath)
+  );
 }
 
-async function listCoreFilesRecursive(prefix = "core", depth = 0) {
-  if (depth > 20) throw new Error("Profundidade máxima de pastas excedida.");
-
-  const files = [];
-  let offset = 0;
-  const limit = 1000;
-
-  while (true) {
-    const response = await supabaseRequest(
-      `/storage/v1/object/list/${BUCKET}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prefix,
-          limit,
-          offset,
-          sortBy: { column: "name", order: "asc" }
-        })
-      }
-    );
-
-    const result = await response.json();
-    if (!response.ok) {
-      console.error("[CORE DIRECTORY]", prefix, result);
-      throw new Error(result.message || result.error || "Erro ao consultar pasta do núcleo.");
-    }
-    if (!Array.isArray(result)) throw new Error("Resposta inválida do Storage.");
-
-    for (const item of result) {
-      if (!item || !item.name) continue;
-      const name = item.name;
-      const fullPath = name.startsWith(prefix + "/") ? name : `${prefix}/${name}`;
-      const isFolder = item.id == null && item.metadata == null;
-
-      if (isFolder) {
-        const nestedFiles = await listCoreFilesRecursive(fullPath, depth + 1);
-        files.push(...nestedFiles);
-      } else {
-        files.push({
-          name: name.split("/").pop(),
-          path: fullPath,
-          size: Number(item.metadata?.size || 0),
-          updatedAt: item.updated_at || item.created_at || null
-        });
-      }
-    }
-
-    if (result.length < limit) break;
-    offset += limit;
+function releaseDiskPath(storagePath) {
+  if (!/^releases\/\d+\.\d+\.\d+\/[a-f0-9-]{36}\.zip$/i.test(storagePath)) {
+    throw new Error("Caminho do pacote inválido.");
   }
 
-  return files;
+  return path.join(STORAGE_ROOT, storagePath);
+}
+
+function coreDiskPath(filePath) {
+  const safe = safeCorePath(filePath);
+  if (!safe) throw new Error("Caminho do núcleo inválido.");
+  return path.join(CORE_DIR, safe);
+}
+
+async function ensureStorage() {
+  await fs.promises.mkdir(RELEASES_DIR, { recursive: true });
+  await fs.promises.mkdir(CORE_DIR, { recursive: true });
+}
+
+function getUploadedBuffer(req, maxSize) {
+  const file = req.file;
+
+  if (!file || !Buffer.isBuffer(file.buffer)) {
+    throw new Error("Nenhum arquivo foi enviado.");
+  }
+
+  if (!file.buffer.length || file.buffer.length > maxSize) {
+    throw new Error("Tamanho do arquivo inválido.");
+  }
+
+  return file.buffer;
+}
+
+function verifyZip(buffer) {
+  return (
+    buffer.length >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b
+  );
+}
+
+function sha256(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+async function saveReleaseFile(version, buffer) {
+  if (!verifyZip(buffer)) {
+    throw new Error("O arquivo enviado não possui uma assinatura ZIP válida.");
+  }
+
+  const storagePath =
+    `releases/${version}/${crypto.randomUUID()}.zip`;
+
+  const destination = releaseDiskPath(storagePath);
+
+  await fs.promises.mkdir(path.dirname(destination), {
+    recursive: true
+  });
+
+  await fs.promises.writeFile(destination, buffer, { flag: "wx" });
+
+  return {
+    storagePath,
+    packageSize: buffer.length,
+    sha256: sha256(buffer)
+  };
+}
+
+async function getReleaseFile(release) {
+  if (!safeReleasePath(release.version, release.storage_path)) {
+    throw new Error("Caminho do pacote inválido.");
+  }
+
+  const filePath = releaseDiskPath(release.storage_path);
+  const buffer = await fs.promises.readFile(filePath);
+
+  if (
+    buffer.length !== Number(release.package_size) ||
+    sha256(buffer) !== String(release.sha256 || "").toLowerCase() ||
+    !verifyZip(buffer)
+  ) {
+    throw new Error("O pacote armazenado não passou na verificação de integridade.");
+  }
+
+  return buffer;
+}
+
+async function getAccountName(userId) {
+  const result = await db.query(
+    "SELECT username FROM accounts WHERE id = $1 LIMIT 1",
+    [userId]
+  );
+
+  return result.rows[0]?.username || "Conta não identificada";
 }
 
 module.exports = async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
 
   const secret = process.env.ADMIN_SESSION_SECRET;
+
   if (!secret || secret.length < 32) {
-    return res.status(500).json({ error: "Chave de sessão não configurada" });
+    return res.status(500).json({
+      error: "Chave de sessão não configurada."
+    });
   }
 
   const action = req.query?.action || req.body?.action;
@@ -242,14 +220,18 @@ module.exports = async (req, res) => {
       username.length > 100 ||
       password.length > 200
     ) {
-      return res.status(400).json({ error: "Preencha usuário e senha corretamente" });
+      return res.status(400).json({
+        error: "Preencha usuário e senha corretamente."
+      });
     }
 
     if (
       !safeEqual(username, process.env.ADMIN_USERNAME || "") ||
       !safeEqual(password, process.env.ADMIN_PASSWORD || "")
     ) {
-      return res.status(401).json({ error: "Usuário ou senha incorretos" });
+      return res.status(401).json({
+        error: "Usuário ou senha incorretos."
+      });
     }
 
     const payload = Buffer.from(JSON.stringify({
@@ -257,23 +239,20 @@ module.exports = async (req, res) => {
       exp: Date.now() + 8 * 60 * 60 * 1000
     })).toString("base64url");
 
-    const signature = sign(payload, secret);
     res.setHeader(
       "Set-Cookie",
-      `zucker_admin=${payload}.${signature}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
+      `zucker_admin=${payload}.${sign(payload, secret)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`
     );
 
     return res.status(200).json({ success: true });
-          }
-  
-  // VERIFICAR SESSÃO
+  }
+
+  // AUTENTICAÇÃO
   if (action === "auth" && req.method === "GET") {
     const session = verifySession(req, secret);
 
     if (!session) {
-      return res.status(401).json({
-        authenticated: false
-      });
+      return res.status(401).json({ authenticated: false });
     }
 
     return res.status(200).json({
@@ -289,384 +268,220 @@ module.exports = async (req, res) => {
       "zucker_admin=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
     );
 
-    return res.status(200).json({
-      success: true
-    });
+    return res.status(200).json({ success: true });
   }
 
-  // PROTEGER TODAS AS OUTRAS OPERAÇÕES
+  // PROTEGER DEMAIS OPERAÇÕES
   const session = verifySession(req, secret);
 
   if (!session) {
     return res.status(401).json({
-      error: "Acesso não autorizado"
+      error: "Acesso não autorizado."
     });
   }
 
-  const supabaseUrl = supabaseBaseUrl();
+  try {
+    await ensureStorage();
 
-  // HISTÓRICO DE VALIDADE
-  if (action === "list_validity_history" && req.method === "GET") {
-    try {
-      const response = await supabaseRequest(
-        "/rest/v1/account_validity_history?select=*&order=created_at.desc&limit=2000"
+    // TESTE DE CONEXÃO
+    if (
+      (action === "supabase_test" || action === "server_test") &&
+      req.method === "GET"
+    ) {
+      const result = await db.query(
+        "SELECT current_database() AS database"
       );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        console.error("[VALIDITY HISTORY]", result);
-
-        return res.status(502).json({
-          error: "Não foi possível carregar o histórico de validade."
-        });
-      }
 
       return res.status(200).json({
         success: true,
-        history: result
-      });
-    } catch (error) {
-      console.error("[VALIDITY HISTORY]", error);
-
-      return res.status(500).json({
-        error: "Erro ao consultar o histórico de validade."
+        message: "Conexão com PostgreSQL estabelecida!",
+        database: result.rows[0].database
       });
     }
-  }
 
-  // TESTAR SUPABASE
-  if (action === "supabase_test" && req.method === "GET") {
-    try {
-      const response = await supabaseRequest(
-        "/rest/v1/bot_releases?select=id,version,status,created_at&order=created_at.desc"
-      );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        return res.status(502).json({
-          error: "O Supabase recusou a consulta",
-          details: result.message || result.error || "Erro desconhecido"
-        });
-      }
+    // HISTÓRICO DE VALIDADE
+    if (action === "list_validity_history" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT
+          h.id,
+          h.user_id,
+          COALESCE(h.details->>'account_name', a.username, 'Conta não identificada') AS account_name,
+          COALESCE(h.details->>'event_type', h.action) AS event_type,
+          h.days_added,
+          h.previous_valid_until,
+          h.new_valid_until,
+          h.created_at
+        FROM account_validity_history h
+        LEFT JOIN accounts a ON a.id = h.user_id
+        ORDER BY h.created_at DESC
+        LIMIT 2000
+      `);
 
       return res.status(200).json({
         success: true,
-        message: "Conexão com Supabase estabelecida!",
-        projectRef: supabaseProjectRef(),
-        agentProjectRef: AGENT_SUPABASE_PROJECT_REF,
-        agentProjectMatch: supabaseProjectRef() === AGENT_SUPABASE_PROJECT_REF,
-        releases: result
-      });
-    } catch (error) {
-      console.error("[SUPABASE]", error);
-
-      return res.status(500).json({
-        error: "Falha ao conectar com Supabase"
+        history: result.rows
       });
     }
-  }
 
-  // LISTAR VERSÕES
-  if (action === "list_releases" && req.method === "GET") {
-    try {
-      const response = await supabaseRequest(
-        "/rest/v1/bot_releases?select=id,version,status,created_at,release_notes,package_size,sha256,storage_path&order=created_at.desc"
-      );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        console.error("[LIST RELEASES]", result);
-
-        return res.status(502).json({
-          error: "Não foi possível listar as versões."
-        });
-      }
+    // LISTAR VERSÕES
+    if (action === "list_releases" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT
+          id, version, status, created_at,
+          release_notes, changelog, package_size,
+          sha256, storage_path, published_at
+        FROM bot_releases
+        ORDER BY created_at DESC
+      `);
 
       return res.status(200).json({
         success: true,
-        releases: result
+        releases: result.rows
       });
-    } catch (error) {
-      console.error("[LIST RELEASES]", error);
-
-      return res.status(500).json({
-        error: "Erro ao buscar as versões."
-      });
-    }
-  }
-
-  // PUBLICAR VERSÃO
-  if (action === "publish_release" && req.method === "POST") {
-    try {
-      assertAgentSupabaseProject();
-      const { id } = req.body || {};
-
-      if (typeof id !== "string" || !id.trim() || id.length > 100) {
-        return res.status(400).json({
-          error: "Identificador da versão inválido."
-        });
       }
+                  
+    // UPLOAD DE PACOTE ZIP
+    if (action === "create_upload" && req.method === "POST") {
+      const version = String(req.body?.version || "");
 
-      const lookup = await supabaseRequest(
-        `/rest/v1/bot_releases?id=eq.${encodeURIComponent(id)}&select=id,version,status,storage_path,sha256,package_size`
-      );
-
-      const releaseRows = await lookup.json().catch(() => []);
-
-      if (!lookup.ok || !Array.isArray(releaseRows)) {
-        throw new Error("Não foi possível validar o registro da versão.");
-      }
-
-      if (!releaseRows.length) {
-        return res.status(404).json({
-          error: "Versão não encontrada."
-        });
-      }
-
-      const release = releaseRows[0];
-
-      if (!/^\d+\.\d+\.\d+$/.test(String(release.version || ""))) {
-        return res.status(400).json({
-          error: "A versão cadastrada possui um número inválido."
-        });
-      }
-
-      if (!/^[a-f0-9]{64}$/i.test(String(release.sha256 || ""))) {
-        return res.status(400).json({
-          error: "O SHA-256 cadastrado é inválido."
-        });
-      }
-
-      if (
-        !Number.isSafeInteger(Number(release.package_size)) ||
-        Number(release.package_size) <= 0
-      ) {
-        return res.status(400).json({
-          error: "O tamanho do pacote cadastrado é inválido."
-        });
-      }
-
-      const verifiedPackage = await verifyReleaseObject(
-        release.version,
-        release.storage_path,
-        Number(release.package_size)
-      );
-      if (verifiedPackage.sha256 !== String(release.sha256).toLowerCase()) {
-        return res.status(409).json({ error: "O SHA-256 do ZIP armazenado não confere com o cadastro. Envie o pacote novamente." });
-      }
-
-      const response = await supabaseRequest(
-        `/rest/v1/bot_releases?id=eq.${encodeURIComponent(id)}&select=id,version,status`,
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Prefer: "return=representation"
-          },
-          body: JSON.stringify({
-            status: "published"
-          })
-        }
-      );
-
-      const result = await response.json().catch(() => []);
-
-      if (!response.ok) {
-        console.error("[PUBLISH RELEASE]", result);
-
-        return res.status(400).json({
-          error: result.message || result.error || "Não foi possível publicar a versão."
-        });
-      }
-
-      if (!result.length) {
-        return res.status(404).json({
-          error: "Versão não encontrada."
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-        message: `Versão ${release.version} validada no Storage e publicada para os agentes.`,
-        release: result[0]
-      });
-    } catch (error) {
-      console.error("[PUBLISH RELEASE]", error);
-
-      return res.status(error.code === "SUPABASE_PROJECT_MISMATCH" ? 409 : 502).json({
-        error: error.message || "Erro ao publicar a versão."
-      });
-    }
-  }
-
-  // PREPARAR UPLOAD DE PACOTE ZIP
-  if (action === "create_upload" && req.method === "POST") {
-    try {
-      assertAgentSupabaseProject();
-      const { version, fileName, fileSize } = req.body || {};
-
-      if (
-        typeof version !== "string" ||
-        !/^\d+\.\d+\.\d+$/.test(version)
-      ) {
+      if (!/^\d+\.\d+\.\d+$/.test(version)) {
         return res.status(400).json({
           error: "Versão inválida. Use X.Y.Z."
         });
       }
 
-      if (
-        typeof fileName !== "string" ||
-        !fileName.toLowerCase().endsWith(".zip")
-      ) {
+      const buffer = getUploadedBuffer(req, MAX_RELEASE_SIZE);
+
+      if (!verifyZip(buffer)) {
         return res.status(400).json({
-          error: "O arquivo precisa ser ZIP."
+          error: "O arquivo enviado não é um ZIP válido."
         });
       }
 
-      if (
-        !Number.isSafeInteger(fileSize) ||
-        fileSize <= 0 ||
-        fileSize > 50 * 1024 * 1024
-      ) {
-        return res.status(400).json({
-          error: "O ZIP deve ter até 50 MB."
-        });
-      }
-
-      const storagePath =
-        `releases/${version}/${crypto.randomUUID()}.zip`;
-
-      const response = await supabaseRequest(
-        `/storage/v1/object/upload/sign/${BUCKET}/${storagePathUrl(storagePath)}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({})
-        }
-      );
-
-      const result = await response.json();
-
-      if (!response.ok || !result.url) {
-        console.error("[STORAGE SIGN]", result);
-
-        return res.status(502).json({
-          error: "Não foi possível preparar o envio do ZIP.",
-          details: result.message || result.error || "Erro no Storage"
-        });
-      }
-
-      const signedUrl = /^https?:\/\//i.test(result.url)
-        ? result.url
-        : result.url.startsWith("/storage/v1/")
-          ? `${supabaseUrl}${result.url}`
-          : `${supabaseUrl}/storage/v1${result.url.startsWith("/") ? result.url : `/${result.url}`}`;
+      const uploaded = await saveReleaseFile(version, buffer);
 
       return res.status(200).json({
         success: true,
-        storagePath,
-        signedUrl
-      });
-    } catch (error) {
-      console.error("[CREATE UPLOAD]", error);
-
-      return res.status(error.code === "SUPABASE_PROJECT_MISMATCH" ? 409 : 500).json({
-        error: error.message || "Erro ao preparar o envio."
+        storagePath: uploaded.storagePath,
+        packageSize: uploaded.packageSize,
+        sha256: uploaded.sha256
       });
     }
-                                        }
-      
-  // SALVAR VERSÃO COMO RASCUNHO
-  if (action === "save_release" && req.method === "POST") {
-    try {
-      const {
-        version,
-        storagePath,
-        packageSize,
-        changelog
-      } = req.body || {};
 
-      if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) {
+    // SALVAR RASCUNHO
+    if (action === "save_release" && req.method === "POST") {
+      const version = String(req.body?.version || "");
+      const storagePath = String(req.body?.storagePath || "");
+      const packageSize = Number(req.body?.packageSize);
+      const changelog = String(req.body?.changelog || "");
+
+      if (!/^\d+\.\d+\.\d+$/.test(version)) {
         return res.status(400).json({ error: "Versão inválida." });
       }
 
-      if (
-        typeof storagePath !== "string" ||
-        !storagePath.startsWith(`releases/${version}/`) ||
-        !storagePath.endsWith(".zip")
-      ) {
+      if (!safeReleasePath(version, storagePath)) {
         return res.status(400).json({ error: "Arquivo inválido." });
       }
 
-      const size = Number(packageSize);
-
-      if (!Number.isInteger(size) || size < 1 || size > 50 * 1024 * 1024) {
-        return res.status(400).json({ error: "Tamanho do arquivo inválido." });
+      if (
+        !Number.isSafeInteger(packageSize) ||
+        packageSize < 1 ||
+        packageSize > MAX_RELEASE_SIZE
+      ) {
+        return res.status(400).json({
+          error: "Tamanho do arquivo inválido."
+        });
       }
 
-      const verifiedPackage = await verifyReleaseObject(version, storagePath, size);
+      const filePath = releaseDiskPath(storagePath);
+      const buffer = await fs.promises.readFile(filePath);
 
-      const result = await supabaseRequest("/rest/v1/bot_releases", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Prefer: "return=representation"
-        },
-        body: JSON.stringify({
-          version,
-          storage_path: storagePath,
-          sha256: verifiedPackage.sha256,
-          package_size: size,
-          changelog: String(changelog || ""),
-          status: "draft"
-        })
-      });
-
-      if (!result.ok) {
-        throw new Error(await result.text());
+      if (
+        buffer.length !== packageSize ||
+        !verifyZip(buffer)
+      ) {
+        return res.status(400).json({
+          error: "O pacote enviado não passou na verificação."
+        });
       }
 
-      const release = await result.json();
+      const digest = sha256(buffer);
+
+      const result = await db.query(`
+        INSERT INTO bot_releases
+          (version, status, storage_path, sha256, package_size,
+           release_notes, changelog, created_at)
+        VALUES ($1, 'draft', $2, $3, $4, $5, $5, NOW())
+        RETURNING *
+      `, [
+        version,
+        storagePath,
+        digest,
+        packageSize,
+        changelog
+      ]);
 
       return res.status(200).json({
         success: true,
-        release: release[0]
+        release: result.rows[0]
       });
-    } catch (error) {
-      console.error("[SAVE RELEASE]", error);
-      return res.status(502).json({
-  error: error.message || "Não foi possível salvar a versão."
-});
     }
-  }
 
-  // APAGAR RASCUNHO
-  if (action === "delete_release" && req.method === "POST") {
-    try {
-      const { id } = req.body || {};
+    // PUBLICAR VERSÃO
+    if (action === "publish_release" && req.method === "POST") {
+      const id = String(req.body?.id || "");
 
-      if (typeof id !== "string" || !id.trim()) {
-        return res.status(400).json({ error: "Identificador inválido." });
-      }
-
-      const releaseResponse = await supabaseRequest(
-        `/rest/v1/bot_releases?id=eq.${encodeURIComponent(id)}&select=id,version,storage_path,status`
+      const lookup = await db.query(
+        "SELECT * FROM bot_releases WHERE id = $1 LIMIT 1",
+        [id]
       );
 
-      if (!releaseResponse.ok) {
-        throw new Error(await releaseResponse.text());
-      }
-
-      const releases = await releaseResponse.json();
-      const release = releases[0];
+      const release = lookup.rows[0];
 
       if (!release) {
-        return res.status(404).json({ error: "Versão não encontrada." });
+        return res.status(404).json({
+          error: "Versão não encontrada."
+        });
+      }
+
+      if (!/^\d+\.\d+\.\d+$/.test(String(release.version))) {
+        return res.status(400).json({
+          error: "Número de versão inválido."
+        });
+      }
+
+      await getReleaseFile(release);
+
+      const result = await db.query(`
+        UPDATE bot_releases
+        SET status = 'published',
+            published_at = NOW()
+        WHERE id = $1
+        RETURNING *
+      `, [id]);
+
+      return res.status(200).json({
+        success: true,
+        message: `Versão ${release.version} validada e publicada para os agentes.`,
+        release: result.rows[0]
+      });
+    }
+
+    // APAGAR RASCUNHO
+    if (action === "delete_release" && req.method === "POST") {
+      const id = String(req.body?.id || "");
+
+      const lookup = await db.query(
+        "SELECT * FROM bot_releases WHERE id = $1 LIMIT 1",
+        [id]
+      );
+
+      const release = lookup.rows[0];
+
+      if (!release) {
+        return res.status(404).json({
+          error: "Versão não encontrada."
+        });
       }
 
       if (release.status !== "draft") {
@@ -675,154 +490,124 @@ module.exports = async (req, res) => {
         });
       }
 
-      if (
-        typeof release.storage_path !== "string" ||
-        !new RegExp(
-          `^releases/${release.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[a-f0-9-]{36}\\.zip$`
-        ).test(release.storage_path)
-      ) {
-        return res.status(400).json({ error: "Caminho do arquivo inválido." });
+      if (safeReleasePath(release.version, release.storage_path)) {
+        await fs.promises.unlink(
+          releaseDiskPath(release.storage_path)
+        ).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
       }
 
-      const storageResponse = await supabaseRequest(
-        `/storage/v1/object/${BUCKET}/${storagePathUrl(release.storage_path)}`,
-        { method: "DELETE" }
+      await db.query(
+        "DELETE FROM bot_releases WHERE id = $1 AND status = 'draft'",
+        [id]
       );
-
-      if (!storageResponse.ok && storageResponse.status !== 404) {
-        throw new Error(await storageResponse.text());
-      }
-
-      const deleteResponse = await supabaseRequest(
-        `/rest/v1/bot_releases?id=eq.${encodeURIComponent(id)}&status=eq.draft`,
-        { method: "DELETE" }
-      );
-
-      if (!deleteResponse.ok) {
-        throw new Error(await deleteResponse.text());
-      }
-
-      return res.status(200).json({ success: true });
-    } catch (error) {
-      console.error("[DELETE RELEASE]", error);
-      return res.status(502).json({
-        error: "Não foi possível apagar o rascunho."
-      });
-    }
-  }
-
-  // LISTAR ARQUIVOS DO NÚCLEO
-  if (action === "list_core_files" && req.method === "GET") {
-    try {
-      const files = await listCoreFilesRecursive("core");
 
       return res.status(200).json({
         success: true,
-        files
-      });
-    } catch (error) {
-      console.error("[LIST CORE FILES]", error);
-      return res.status(502).json({
-        error: "Não foi possível listar os arquivos do núcleo."
+        message: "Rascunho apagado com sucesso."
       });
     }
-  }
 
-  // CRIAR UPLOAD DE ARQUIVO DO NÚCLEO
-  if (action === "create_core_upload" && req.method === "POST") {
-    try {
-      const { filePath, fileSize } = req.body || {};
-      const safePath = safeCorePath(filePath);
-      const size = Number(fileSize);
+    // LISTAR ARQUIVOS DO NÚCLEO
+    if (action === "list_core_files" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT id, name, storage_path, sha256, file_size, created_at
+        FROM bot_core_files
+        ORDER BY storage_path ASC
+      `);
+
+      return res.status(200).json({
+        success: true,
+        files: result.rows
+      });
+    }
+
+    // UPLOAD DE ARQUIVO DO NÚCLEO
+    if (action === "create_core_upload" && req.method === "POST") {
+      const safePath = safeCorePath(req.body?.filePath);
 
       if (!safePath) {
-        return res.status(400).json({ error: "Caminho inválido." });
+        return res.status(400).json({
+          error: "Caminho inválido."
+        });
       }
 
-      if (!Number.isInteger(size) || size < 1 || size > 2 * 1024 * 1024) {
-        return res.status(400).json({ error: "Tamanho do arquivo inválido." });
-      }
+      const buffer = getUploadedBuffer(req, MAX_CORE_SIZE);
+      const destination = coreDiskPath(safePath);
 
-      const storagePath = `${CORE_PREFIX}${safePath}`;
+      await fs.promises.mkdir(path.dirname(destination), {
+        recursive: true
+      });
 
-      const response = await supabaseRequest(
-        `/storage/v1/object/upload/sign/${BUCKET}/${storagePathUrl(storagePath)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ upsert: true })
-        }
-      );
+      await fs.promises.writeFile(destination, buffer);
 
-      if (!response.ok) {
-        throw new Error(await response.text());
-      }
+      const storagePath = `core/${safePath}`;
+      const digest = sha256(buffer);
 
-      const data = await response.json();
-      const signedUrl = data.signedURL || data.url;
+      await db.query(`
+        INSERT INTO bot_core_files
+          (name, storage_path, sha256, file_size, created_at)
+        VALUES ($1, $2, $3, $4, NOW())
+        ON CONFLICT (storage_path)
+        DO UPDATE SET
+          name = EXCLUDED.name,
+          sha256 = EXCLUDED.sha256,
+          file_size = EXCLUDED.file_size,
+          created_at = NOW()
+      `, [
+        path.basename(safePath),
+        storagePath,
+        digest,
+        buffer.length
+      ]);
 
       return res.status(200).json({
         success: true,
-        signedUrl,
         storagePath
       });
-    } catch (error) {
-      console.error("[CREATE CORE UPLOAD]", error);
-      return res.status(502).json({
-        error: "Não foi possível preparar o envio do arquivo."
-      });
     }
-  }
 
-  // APAGAR ARQUIVO DO NÚCLEO
-  if (action === "delete_core_file" && req.method === "POST") {
-    try {
-      const { storagePath } = req.body || {};
+    // APAGAR ARQUIVO DO NÚCLEO
+    if (action === "delete_core_file" && req.method === "POST") {
+      const storagePath = String(req.body?.storagePath || "");
 
-      if (
-        typeof storagePath !== "string" ||
-        !storagePath.startsWith(CORE_PREFIX)
-      ) {
-        return res.status(400).json({ error: "Caminho inválido." });
+      if (!storagePath.startsWith("core/")) {
+        return res.status(400).json({
+          error: "Caminho inválido."
+        });
       }
 
-      const safePath = safeCorePath(storagePath.slice(CORE_PREFIX.length));
-
-      if (!safePath) {
-        return res.status(400).json({ error: "Caminho inválido." });
-      }
-
-      const response = await supabaseRequest(
-        `/storage/v1/object/${BUCKET}`,
-        {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prefixes: [`${CORE_PREFIX}${safePath}`]
-          })
-        }
+      const safePath = safeCorePath(
+        storagePath.slice("core/".length)
       );
 
-      if (!response.ok) {
-        throw new Error(await response.text());
+      if (!safePath) {
+        return res.status(400).json({
+          error: "Caminho inválido."
+        });
       }
 
-      return res.status(200).json({ success: true });
-    } catch (error) {
-      console.error("[DELETE CORE FILE]", error);
-      return res.status(502).json({
-        error: "Não foi possível apagar o arquivo do núcleo."
-      });
-    }
-  }
+      const destination = coreDiskPath(safePath);
 
-  // ADICIONAR OU RENOVAR VALIDADE DA CONTA
-  if (action === "set_validity" && req.method === "POST") {
-    try {
-      const { userId } = req.body || {};
+      await fs.promises.unlink(destination).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+
+      await db.query(
+        "DELETE FROM bot_core_files WHERE storage_path = $1",
+        [storagePath]
+      );
+
+      return res.status(200).json({ success: true });
+    }
+      
+    // ADICIONAR OU RENOVAR VALIDADE
+    if (action === "set_validity" && req.method === "POST") {
+      const userId = String(req.body?.userId || "");
       const days = Number(req.body?.days);
 
-      if (typeof userId !== "string" || !userId.trim() || userId.length > 100) {
+      if (!/^[0-9a-f-]{36}$/i.test(userId)) {
         return res.status(400).json({ error: "Conta inválida." });
       }
 
@@ -834,21 +619,14 @@ module.exports = async (req, res) => {
 
       const access = await getAccountAccessById(userId);
       const now = Date.now();
-      const previousValidUntil = access.validityUntil || null;
-      const currentTime = previousValidUntil
-        ? new Date(previousValidUntil).getTime()
-        : 0;
-
-      const baseTime =
-        Number.isFinite(currentTime) && currentTime > now
-          ? currentTime
-          : now;
-
+      const previous = access.validityUntil || null;
+      const previousTime = previous ? new Date(previous).getTime() : 0;
+      const baseTime = previousTime > now ? previousTime : now;
       const validUntil = new Date(
-        baseTime + days * 24 * 60 * 60 * 1000
+        baseTime + days * 86400000
       ).toISOString();
 
-      const renewalCount = Number(access.validityRenewalCount || 0) + 1;
+      const renewalCount = access.validityRenewalCount + 1;
 
       const updated = await updateAccountControl(userId, {
         zucker_valid_until: validUntil,
@@ -858,41 +636,30 @@ module.exports = async (req, res) => {
         zucker_validity_renewal_count: renewalCount
       });
 
+      const accountName = access.metadata.username || "Conta não identificada";
+
       let historySaved = false;
 
       try {
-        const accountName =
-          access.user?.user_metadata?.username ||
-          access.user?.user_metadata?.name ||
-          access.user?.email?.split("@")[0] ||
-          "Conta não identificada";
-
-        const historyResponse = await supabaseRequest(
-          "/rest/v1/account_validity_history",
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Prefer: "return=minimal"
-            },
-            body: JSON.stringify({
-              user_id: userId,
-              account_name: accountName,
-              event_type: "validity_added",
-              days_added: days,
-              previous_valid_until: previousValidUntil,
-              new_valid_until: updated.validityUntil
-            })
-          }
-        );
-
-        if (!historyResponse.ok) {
-          throw new Error(await historyResponse.text());
-        }
+        await db.query(`
+          INSERT INTO account_validity_history
+            (user_id, action, validity_type, previous_valid_until,
+             new_valid_until, days_added, details, created_at)
+          VALUES ($1, 'validity_added', 'paid', $2, $3, $4, $5, NOW())
+        `, [
+          userId,
+          previous,
+          updated.validityUntil,
+          days,
+          JSON.stringify({
+            account_name: accountName,
+            event_type: "validity_added"
+          })
+        ]);
 
         historySaved = true;
-      } catch (historyError) {
-        console.error("[SAVE VALIDITY HISTORY]", historyError);
+      } catch (error) {
+        console.error("[VALIDITY HISTORY]", error.message);
       }
 
       return res.status(200).json({
@@ -903,25 +670,18 @@ module.exports = async (req, res) => {
         renewal_count: updated.validityRenewalCount,
         history_saved: historySaved
       });
-    } catch (error) {
-      console.error("[SET USER VALIDITY]", error);
-      return res.status(error.status === 404 ? 404 : 502).json({
-        error: "Não foi possível atualizar a validade da conta."
-      });
     }
-  }
 
-  // SUSPENDER OU LIBERAR CONTA
-  if (
-    (action === "suspend_user" || action === "unsuspend_user") &&
-    req.method === "POST"
-  ) {
-    try {
-      const { userId } = req.body || {};
+    // SUSPENDER OU LIBERAR CONTA
+    if (
+      (action === "suspend_user" || action === "unsuspend_user") &&
+      req.method === "POST"
+    ) {
+      const userId = String(req.body?.userId || "");
       const minutes = Number(req.body?.minutes);
       const reason = String(req.body?.reason || "").trim();
 
-      if (typeof userId !== "string" || !userId.trim() || userId.length > 100) {
+      if (!/^[0-9a-f-]{36}$/i.test(userId)) {
         return res.status(400).json({ error: "Conta inválida." });
       }
 
@@ -929,33 +689,38 @@ module.exports = async (req, res) => {
         action === "suspend_user" &&
         (!Number.isInteger(minutes) || minutes < 1 || minutes > 43200)
       ) {
-        return res.status(400).json({ error: "Duração da suspensão inválida." });
+        return res.status(400).json({
+          error: "Duração da suspensão inválida."
+        });
       }
 
       if (action === "suspend_user" && !reason) {
-        return res.status(400).json({ error: "Informe o motivo da suspensão." });
+        return res.status(400).json({
+          error: "Informe o motivo da suspensão."
+        });
       }
 
       if (reason.length > 500) {
-        return res.status(400).json({ error: "Motivo muito longo." });
+        return res.status(400).json({
+          error: "Motivo muito longo."
+        });
       }
 
       const now = new Date();
 
-      const updates =
-        action === "suspend_user"
-          ? {
-              zucker_suspended_until: new Date(
-                now.getTime() + minutes * 60000
-              ).toISOString(),
-              zucker_suspended_at: now.toISOString(),
-              zucker_suspension_reason: reason
-            }
-          : {
-              zucker_suspended_until: null,
-              zucker_suspended_at: null,
-              zucker_suspension_reason: null
-            };
+      const updates = action === "suspend_user"
+        ? {
+            zucker_suspended_until: new Date(
+              now.getTime() + minutes * 60000
+            ).toISOString(),
+            zucker_suspended_at: now.toISOString(),
+            zucker_suspension_reason: reason
+          }
+        : {
+            zucker_suspended_until: null,
+            zucker_suspended_at: null,
+            zucker_suspension_reason: null
+          };
 
       const access = await updateAccountControl(userId, updates);
 
@@ -965,272 +730,111 @@ module.exports = async (req, res) => {
         suspended_until: access.suspendedUntil,
         reason: access.suspensionReason
       });
-    } catch (error) {
-      console.error("[USER SUSPENSION]", error);
-      return res.status(error.status === 404 ? 404 : 502).json({
-        error: "Não foi possível alterar a suspensão da conta."
-      });
     }
-  }
-    
-  // ==========================================
-  // EXCLUIR CONTA DEFINITIVAMENTE
-  // ==========================================
 
-  if (action === "delete_account" && req.method === "POST") {
-    try {
-      const { userId } = req.body || {};
+    // EXCLUIR CONTA
+    if (action === "delete_account" && req.method === "POST") {
+      const userId = String(req.body?.userId || "");
 
-      if (
-        typeof userId !== "string" ||
-        !/^[0-9a-f-]{36}$/i.test(userId)
-      ) {
+      if (!/^[0-9a-f-]{36}$/i.test(userId)) {
         return res.status(400).json({
           error: "ID da conta inválido."
         });
       }
 
-      // Garante que estamos usando o mesmo Supabase dos bots.
-      assertAgentSupabaseProject();
-
-      const userFilter = encodeURIComponent(userId);
-
-      // 1. Confirma que a conta existe.
-      const userResponse = await supabaseRequest(
-        `/auth/v1/admin/users/${userFilter}`
+      const result = await db.query(
+        "DELETE FROM accounts WHERE id = $1 RETURNING id",
+        [userId]
       );
 
-      const userData = await userResponse.json().catch(() => ({}));
-
-      if (!userResponse.ok || !userData.id) {
+      if (!result.rowCount) {
         return res.status(404).json({
           error: "Conta não encontrada."
         });
-      }
-
-      // 2. Localiza os dispositivos da conta.
-      const devicesResponse = await supabaseRequest(
-        `/rest/v1/devices?user_id=eq.${userFilter}&select=id`
-      );
-
-      const devices = await devicesResponse.json().catch(() => []);
-
-      if (!devicesResponse.ok || !Array.isArray(devices)) {
-        throw new Error("Não foi possível localizar os dispositivos.");
-      }
-
-      const deviceIds = devices
-        .map(device => device.id)
-        .filter(id => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
-
-      // 3. Revoga imediatamente a autorização dos bots.
-      const revokeResponse = await supabaseRequest(
-        `/rest/v1/devices?user_id=eq.${userFilter}`,
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            agent_token_hash: null,
-            whatsapp_connected: false
-          })
-        }
-      );
-
-      if (!revokeResponse.ok) {
-        throw new Error("Não foi possível revogar a autorização dos bots.");
-      }
-
-      // 4. Apaga as sessões vinculadas aos dispositivos.
-      if (deviceIds.length) {
-        const sessionsResponse = await supabaseRequest(
-          `/rest/v1/bot_sessions?device_id=in.(${deviceIds.join(",")})`,
-          { method: "DELETE" }
-        );
-
-        if (!sessionsResponse.ok) {
-          throw new Error("Falha ao apagar sessões do bot.");
-        }
-      }
-
-      // 5. Apaga os demais registros vinculados à conta.
-      const tables = [
-        "whatsapp_pairing",
-        "agent_activations",
-        "agent_commands",
-        "bot_settings",
-        "command_logs",
-        "divulgacao_logs",
-        "bot_update_events",
-        "whatsapp_messages"
-      ];
-
-      for (const table of tables) {
-        const response = await supabaseRequest(
-          `/rest/v1/${table}?user_id=eq.${userFilter}`,
-          { method: "DELETE" }
-        );
-
-        if (!response.ok) {
-          const details = await response.text();
-          console.error("[DELETE ACCOUNT]", table, details);
-          throw new Error(`Falha ao apagar registros de ${table}.`);
-        }
-      }
-
-      // 6. Apaga os dispositivos da conta.
-      const deviceDelete = await supabaseRequest(
-        `/rest/v1/devices?user_id=eq.${userFilter}`,
-        { method: "DELETE" }
-      );
-
-      if (!deviceDelete.ok) {
-        throw new Error("Falha ao apagar os dispositivos.");
-      }
-
-      // 7. Por último, exclui definitivamente a conta do Supabase Auth.
-      const authDelete = await supabaseRequest(
-        `/auth/v1/admin/users/${userFilter}`,
-        { method: "DELETE" }
-      );
-
-      if (!authDelete.ok) {
-        const details = await authDelete.text();
-        console.error("[DELETE ACCOUNT AUTH]", details);
-        throw new Error(
-          "Os dados foram tratados, mas o Supabase não conseguiu excluir a conta."
-        );
       }
 
       return res.status(200).json({
         success: true,
         message: "Conta e dados vinculados excluídos com sucesso."
       });
-
-    } catch (error) {
-      console.error("[DELETE ACCOUNT]", error);
-
-      return res.status(502).json({
-        error: error.message || "Não foi possível excluir a conta."
-      });
     }
-  }
 
-  // LISTAR TODAS AS CONTAS CADASTRADAS
-  if (action === "list_accounts" && req.method === "GET") {
-    try {
-      const accounts = [];
-      const perPage = 1000;
+    // LISTAR CONTAS
+    if (action === "list_accounts" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT
+          id,
+          username,
+          role,
+          status,
+          created_at,
+          zucker_valid_until,
+          zucker_validity_type,
+          zucker_validity_renewal_count,
+          zucker_validity_trial_granted_at,
+          zucker_suspended_until,
+          zucker_suspension_reason
+        FROM accounts
+        ORDER BY created_at DESC
+      `);
 
-      for (let page = 1; page <= 20; page++) {
-        const response = await supabaseRequest(
-          `/auth/v1/admin/users?page=${page}&per_page=${perPage}`
-        );
+      const accounts = result.rows.map(user => {
+        const access = require("../account-access").evaluateAccess({
+          zucker_valid_until: user.zucker_valid_until,
+          zucker_validity_type: user.zucker_validity_type,
+          zucker_validity_renewal_count: user.zucker_validity_renewal_count,
+          zucker_validity_trial_granted_at: user.zucker_validity_trial_granted_at,
+          zucker_suspended_until: user.zucker_suspended_until,
+          zucker_suspension_reason: user.zucker_suspension_reason
+        });
 
-        const data = await response.json().catch(() => ({}));
-
-        if (!response.ok) {
-          throw new Error(
-            data.message || data.msg || "Falha ao consultar usuários."
-          );
-        }
-
-        const users = Array.isArray(data.users) ? data.users : [];
-
-        if (!users.length) break;
-
-        for (const user of users) {
-          try {
-            const access = await getAccountAccessForUser(user, false);
-            const meta = access.metadata;
-
-            accounts.push({
-              user_id: user.id,
-              account_name:
-                meta.username ||
-                user.email?.split("@")[0] ||
-                "Não identificado",
-              email: user.email || null,
-              created_at: user.created_at || null,
-              valid_until: access.validityUntil,
-              validity_type: access.validityType,
-              validity_remaining_ms: access.validityRemainingMs,
-              validity_expired: access.validityExpired,
-              renewal_count: access.validityRenewalCount,
-              trial_granted_at: access.trialGrantedAt,
-              suspended: access.suspended,
-              suspended_until: access.suspendedUntil,
-              suspension_reason: access.suspensionReason
-            });
-          } catch (accountError) {
-            console.error(
-              "[LIST ACCOUNT ITEM]",
-              user.id,
-              accountError.message
-            );
-          }
-        }
-
-        if (users.length < perPage) break;
-      }
-
-      accounts.sort(
-        (a, b) =>
-          new Date(b.created_at || 0) - new Date(a.created_at || 0)
-      );
+        return {
+          user_id: user.id,
+          account_name: user.username || "Não identificado",
+          email: null,
+          created_at: user.created_at,
+          valid_until: access.validityUntil,
+          validity_type: access.validityType,
+          validity_remaining_ms: access.validityRemainingMs,
+          validity_expired: access.validityExpired,
+          renewal_count: access.validityRenewalCount,
+          trial_granted_at: access.trialGrantedAt,
+          suspended: access.suspended,
+          suspended_until: access.suspendedUntil,
+          suspension_reason: access.suspensionReason
+        };
+      });
 
       return res.status(200).json({
         success: true,
         accounts
       });
-    } catch (error) {
-      console.error("[LIST ACCOUNTS]", error);
-
-      return res.status(502).json({
-        error: "Não foi possível consultar as contas."
-      });
     }
-  }
 
-  // RELATÓRIOS DE ATUALIZAÇÃO
-  if (action === "list_update_reports" && req.method === "GET") {
-    try {
-      const response = await supabaseRequest(
-        "/rest/v1/bot_update_events?select=id,user_id,device_id,version,status,message,created_at&order=created_at.desc&limit=100"
-      );
-
-      const reports = await response.json().catch(() => []);
-
-      if (!response.ok) {
-        throw new Error("Falha ao consultar os relatórios de atualização.");
-      }
+    // RELATÓRIOS DE ATUALIZAÇÃO
+    if (action === "list_update_reports" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT
+          id, user_id, device_id, version,
+          status, message, created_at
+        FROM bot_update_events
+        ORDER BY created_at DESC
+        LIMIT 100
+      `);
 
       return res.status(200).json({
         success: true,
-        reports: Array.isArray(reports) ? reports : []
-      });
-    } catch (error) {
-      console.error("[UPDATE REPORTS]", error);
-
-      return res.status(502).json({
-        error: "Não foi possível consultar os relatórios."
+        reports: result.rows
       });
     }
-  }
 
-  // ==========================================
-  // FORÇAR DESVINCULAÇÃO DO DISPOSITIVO
-  // ==========================================
-
-  if (action === "force_unlink_device" && req.method === "POST") {
-    try {
-      const { deviceId, userId } = req.body || {};
+    // FORÇAR DESVINCULAÇÃO
+    if (action === "force_unlink_device" && req.method === "POST") {
+      const deviceId = String(req.body?.deviceId || "");
+      const userId = String(req.body?.userId || "");
 
       if (
-        typeof deviceId !== "string" ||
         !/^[0-9a-f-]{36}$/i.test(deviceId) ||
-        typeof userId !== "string" ||
         !/^[0-9a-f-]{36}$/i.test(userId)
       ) {
         return res.status(400).json({
@@ -1238,40 +842,16 @@ module.exports = async (req, res) => {
         });
       }
 
-      const response = await supabaseRequest(
-        `/rest/v1/devices?id=eq.${encodeURIComponent(deviceId)}` +
-        `&user_id=eq.${encodeURIComponent(userId)}&select=id`,
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Prefer: "return=representation"
-          },
-          body: JSON.stringify({
-            agent_token_hash: null,
-            whatsapp_connected: false
-          })
-        }
-      );
+      const result = await db.query(`
+        UPDATE devices
+        SET agent_token_hash = NULL,
+            whatsapp_connected = FALSE,
+            updated_at = NOW()
+        WHERE id = $1 AND user_id = $2
+        RETURNING id
+      `, [deviceId, userId]);
 
-      const updated = await response.json().catch(() => []);
-
-      if (!response.ok) {
-        console.error("[FORCE UNLINK]", updated);
-
-        return res.status(502).json({
-          error: "Falha no Supabase ao revogar dispositivo.",
-          details:
-            updated.message ||
-            updated.error ||
-            updated.details ||
-            JSON.stringify(updated),
-          code: updated.code || null,
-          hint: updated.hint || null
-        });
-      }
-
-      if (!Array.isArray(updated) || !updated.length) {
+      if (!result.rowCount) {
         return res.status(404).json({
           error: "Dispositivo não encontrado nesta conta."
         });
@@ -1281,121 +861,90 @@ module.exports = async (req, res) => {
         success: true,
         message: "Dispositivo desvinculado e autorização revogada."
       });
-
-    } catch (error) {
-      console.error("[FORCE UNLINK]", error);
-
-      return res.status(500).json({
-        error: "Erro ao forçar a desvinculação."
-      });
     }
-  }
 
-  // ==========================================
-  // DISPOSITIVOS CONECTADOS
-  // ==========================================
+    // LISTAR DISPOSITIVOS
+    if (action === "list_devices" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT
+          d.id,
+          d.user_id,
+          d.device_name,
+          d.status,
+          d.last_seen,
+          d.whatsapp_connected,
+          a.username AS account_name,
+          a.zucker_valid_until,
+          a.zucker_validity_type,
+          a.zucker_validity_renewal_count,
+          a.zucker_validity_trial_granted_at,
+          a.zucker_suspended_until,
+          a.zucker_suspension_reason,
+          (
+            SELECT p.phone_number
+            FROM whatsapp_pairing p
+            WHERE p.device_id = d.id
+            ORDER BY p.created_at DESC
+            LIMIT 1
+          ) AS whatsapp_number
+        FROM devices d
+        LEFT JOIN accounts a ON a.id = d.user_id
+        ORDER BY d.last_seen DESC NULLS LAST
+      `);
 
-  if (action === "list_devices" && req.method === "GET") {
-    try {
-      const response = await supabaseRequest(
-        "/rest/v1/devices?select=id,user_id,device_name,status,last_seen,whatsapp_connected&order=last_seen.desc"
-      );
+      const evaluateAccess =
+        require("../account-access").evaluateAccess;
 
-      const result = await response.json();
-
-      if (!response.ok) {
-        console.error("[LIST DEVICES]", result);
-
-        return res.status(502).json({
-          error: "Não foi possível consultar os dispositivos."
+      const devices = result.rows.map(device => {
+        const access = evaluateAccess({
+          zucker_valid_until: device.zucker_valid_until,
+          zucker_validity_type: device.zucker_validity_type,
+          zucker_validity_renewal_count: device.zucker_validity_renewal_count,
+          zucker_validity_trial_granted_at: device.zucker_validity_trial_granted_at,
+          zucker_suspended_until: device.zucker_suspended_until,
+          zucker_suspension_reason: device.zucker_suspension_reason
         });
-      }
 
-      const userIds = [...new Set(
-        result.map(device => device.user_id).filter(Boolean)
-      )];
-
-      const accountInfo = {};
-
-      await Promise.all(userIds.map(async userId => {
-        try {
-          const access = await getAccountAccessById(userId);
-          const metadata = access.metadata;
-
-          accountInfo[userId] = {
-            account_name:
-              access.user?.user_metadata?.username ||
-              access.user?.email?.split("@")[0] ||
-              metadata.username ||
-              "Não identificado",
-            suspended: access.suspended,
-            suspended_until: access.suspendedUntil,
-            suspension_remaining_ms: access.suspensionRemainingMs,
-            suspension_reason: access.suspensionReason,
-            valid_until: access.validityUntil,
-            validity_type: access.validityType,
-            validity_remaining_ms: access.validityRemainingMs,
-            validity_expired: access.validityExpired,
-            renewal_count: access.validityRenewalCount,
-            trial_granted_at: access.trialGrantedAt
-          };
-        } catch (error) {
-          console.error("[DEVICE ACCOUNT INFO]", userId, error.message);
-        }
-      }));
-
-      const pairingResponse = await supabaseRequest(
-        "/rest/v1/whatsapp_pairing?select=device_id,phone_number,created_at&order=created_at.desc&limit=500"
-      );
-
-      const pairings = pairingResponse.ok
-        ? await pairingResponse.json().catch(() => [])
-        : [];
-
-      const pairingInfo = {};
-
-      for (const pairing of pairings) {
-        if (!pairingInfo[pairing.device_id]) {
-          pairingInfo[pairing.device_id] = pairing.phone_number;
-        }
-      }
-
-      const devices = result.map(device => ({
-        ...device,
-        whatsapp_number: pairingInfo[device.id] || null,
-        ...(accountInfo[device.user_id] || {
-         account_name: "Não identificado",
-          suspended: false,
-          suspended_until: null,
-          suspension_remaining_ms: 0,
-          valid_until: null,
-          validity_type: "none",
-          validity_remaining_ms: 0,
-          validity_expired: false,
-          renewal_count: 0,
-          trial_granted_at: null
-        })
-      }));
+        return {
+          id: device.id,
+          user_id: device.user_id,
+          device_name: device.device_name,
+          status: device.status,
+          last_seen: device.last_seen,
+          whatsapp_connected: device.whatsapp_connected,
+          whatsapp_number: device.whatsapp_number,
+          account_name: device.account_name || "Não identificado",
+          suspended: access.suspended,
+          suspended_until: access.suspendedUntil,
+          suspension_remaining_ms: access.suspensionRemainingMs,
+          suspension_reason: access.suspensionReason,
+          valid_until: access.validityUntil,
+          validity_type: access.validityType,
+          validity_remaining_ms: access.validityRemainingMs,
+          validity_expired: access.validityExpired,
+          renewal_count: access.validityRenewalCount,
+          trial_granted_at: access.trialGrantedAt
+        };
+      });
 
       return res.status(200).json({
         success: true,
         devices
       });
-
-    } catch (error) {
-      console.error("[LIST DEVICES]", error);
-
-      return res.status(500).json({
-        error: "Erro ao buscar dispositivos."
-      });
     }
+
+    return res.status(404).json({
+      error: "Operação não encontrada.",
+      receivedAction: action || null,
+      receivedMethod: req.method
+    });
+
+  } catch (error) {
+    console.error("[ADMIN API]", action, error);
+
+    return res.status(error.status || 500).json({
+      error: error.message || "Erro interno na API administrativa."
+    });
   }
-
-  return res.status(404).json({
-    error: "Operação não encontrada",
-    receivedAction: action || null,
-    receivedMethod: req.method
-  });
 };
-
-  
+      
