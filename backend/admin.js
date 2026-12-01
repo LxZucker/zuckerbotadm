@@ -721,7 +721,7 @@ module.exports = async (req, res) => {
       ) {
         return res.status(400).json({
           error: "Duração da suspensão inválida."
-        });
+    });
       }
 
       if (action === "suspend_user" && !reason) {
@@ -793,19 +793,21 @@ module.exports = async (req, res) => {
     if (action === "list_accounts" && req.method === "GET") {
       const result = await db.query(`
         SELECT
-          id,
-          username,
-          role,
-          status,
-          created_at,
-          zucker_valid_until,
-          zucker_validity_type,
-          zucker_validity_renewal_count,
-          zucker_validity_trial_granted_at,
-          zucker_suspended_until,
-          zucker_suspension_reason
-        FROM accounts
-        ORDER BY created_at DESC
+          a.id,
+          a.username,
+          a.role,
+          a.status,
+          a.created_at,
+          a.zucker_valid_until,
+          a.zucker_validity_type,
+          a.zucker_validity_renewal_count,
+          a.zucker_validity_trial_granted_at,
+          a.zucker_suspended_until,
+          a.zucker_suspension_reason,
+          s.owner_number
+        FROM accounts a
+        LEFT JOIN bot_settings s ON s.user_id = a.id
+        ORDER BY a.created_at DESC
       `);
 
       const accounts = result.rows.map(user => {
@@ -822,6 +824,9 @@ module.exports = async (req, res) => {
           user_id: user.id,
           account_name: user.username || "Não identificado",
           email: null,
+          owner_number: user.owner_number
+            ? String(user.owner_number).replace(/\D/g, "")
+            : null,
           created_at: user.created_at,
           valid_until: access.validityUntil,
           validity_type: access.validityType,
