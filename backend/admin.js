@@ -968,6 +968,139 @@ module.exports = async (req, res) => {
       });
     }
 
+
+    // CRIAR COBRANÇA PIX EFÍ
+    if (action === "create_pix_charge" && req.method === "POST") {
+      const { phone, customer_name, plan, accounts } = req.body || {};
+      const plans = {
+        weekly: { days: 7, amount: 13 },
+        monthly: { days: 30, amount: 30 },
+        hosted: { days: 30, amount: 35 },
+        test: { days: 1, amount: 1 }
+      };
+      const selected = plans[String(plan || "")];
+      if (!selected) {
+        return res.status(400).json({ error: "Plano inválido." });
+      }
+      const digits = String(phone || "").replace(/\D/g, "");
+      if (digits.length < 10 || digits.length > 15) {
+        return res.status(400).json({ error: "Telefone inválido." });
+      }
+      if (!Array.isArray(accounts) || !accounts.length || accounts.length > 20) {
+        return res.status(400).json({ error: "Contas inválidas." });
+      }
+      const requestedIds = accounts.map(account =>
+        String(account.user_id || account.id || "").toLowerCase()
+      );
+
+      if (requestedIds.some(uid => !/^[0-9a-f-]{36}$/i.test(uid))) {
+        return res.status(400).json({ error: "ID de conta inválido." });
+      }
+
+      if (new Set(requestedIds).size !== requestedIds.length) {
+        return res.status(400).json({ error: "Contas duplicadas." });
+      }
+
+      // Confere se todas as contas existem.
+      const existingAccounts = await db.query(
+        "SELECT id FROM accounts WHERE id = ANY($1::uuid[])",
+        [requestedIds]
+      );
+      const existingIds = new Set(existingAccounts.rows.map(row => String(row.id).toLowerCase()));
+
+      if (requestedIds.some(uid => !existingIds.has(uid))) {
+        return res.status(404).json({ error: "Uma ou mais contas nao foram encontradas." });
+      }
+
+      // Somente a contratacao nova pode pagar por uma conta nao vinculada.
+      const allowUnlinkedAccount = req.body?.allow_unlinked_account === true;
+
+      if (!allowUnlinkedAccount) {
+        function phoneVariants(value) {
+          let d = String(value || "").replace(/\D/g, "");
+          if (d.startsWith("55") && d.length > 13) d = d.slice(0, 13);
+          if (!d.startsWith("55") && d.length > 11) d = d.slice(-11);
+          const variants = new Set([d]);
+
+          if (d.startsWith("55") && d.length >= 12) variants.add(d.slice(2));
+          else if (d.length === 10 || d.length === 11) variants.add("55" + d);
+
+          for (const v of [...variants]) {
+            if (v.length === 11 && v[2] === "9") variants.add(v.slice(0, 2) + v.slice(3));
+            if (v.length === 13 && v.startsWith("55") && v[4] === "9") variants.add(v.slice(0, 4) + v.slice(5));
+            if (v.length === 10) variants.add(v.slice(0, 2) + "9" + v.slice(2));
+            if (v.length === 12 && v.startsWith("55")) variants.add(v.slice(0, 4) + "9" + v.slice(4));
+          }
+
+          return [...variants].filter(v => v.length >= 10);
+        }
+
+        const variants = phoneVariants(digits);
+        const ownership = await db.query(`
+          SELECT DISTINCT a.id
+          FROM accounts a
+          WHERE
+            EXISTS (
+              SELECT 1 FROM bot_settings s
+              WHERE s.user_id = a.id
+                AND regexp_replace(COALESCE(s.owner_number, ''), '[^0-9]', '', 'g') = ANY($1::text[])
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM devices d
+              JOIN LATERAL (
+                SELECT p.phone_number
+                FROM whatsapp_pairing p
+                WHERE p.device_id = d.id
+                ORDER BY p.created_at DESC
+                LIMIT 1
+              ) p ON TRUE
+              WHERE d.user_id = a.id
+                AND regexp_replace(COALESCE(p.phone_number, ''), '[^0-9]', '', 'g') = ANY($1::text[])
+            )
+        `, [variants]);
+
+        const allowedIds = new Set(ownership.rows.map(row => String(row.id).toLowerCase()));
+
+        if (requestedIds.some(uid => !allowedIds.has(uid))) {
+          return res.status(403).json({
+            error: "Uma ou mais contas nao pertencem a este telefone."
+          });
+        }
+      }
+
+      const pix = require("./pix");
+      const result = await pix.createCharge({
+        phone: digits,
+        customerName: customer_name,
+        plan,
+        days: selected.days,
+        amount: selected.amount,
+        accounts
+      });
+      return res.status(200).json({ success: true, payment: result });
+    }
+
+    // NOTIFICAÇÕES DE PAGAMENTO PENDENTES
+    if (action === "pix_pending_notifications" && req.method === "GET") {
+      const rows = await require("./pix").pendingNotifications();
+      return res.status(200).json({ success: true, notifications: rows });
+    }
+
+    // MARCAR NOTIFICAÇÃO COMO ENVIADA
+    if (action === "pix_mark_notification_sent" && req.method === "POST") {
+      const id = String(req.body?.id || "");
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return res.status(400).json({ error: "ID de notificação inválido." });
+      }
+      const recipient = String(req.body?.recipient || "");
+      if (!["owner", "customer"].includes(recipient)) {
+        return res.status(400).json({ error: "Destinat�rio inv�lido." });
+      }
+      const claimed = await require("./pix").markNotificationRecipientSent(id, recipient);
+      return res.status(200).json({ success: true, claimed });
+    }
+
     return res.status(404).json({
       error: "Operação não encontrada.",
       receivedAction: action || null,
