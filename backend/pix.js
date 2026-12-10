@@ -356,6 +356,81 @@ async function confirmPayment(txid, endToEndId) {
   }
 }
 
+
+async function confirmWalletPayment(txid, endToEndId) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+
+    const found = await client.query(`
+      SELECT c.*, p.product_id AS product_code
+      FROM wallet_pix_charges c
+      JOIN wallet_products p ON p.id = c.product_id
+      WHERE c.txid = $1
+      FOR UPDATE OF c
+    `, [txid]);
+
+    if (!found.rowCount) {
+      await client.query('ROLLBACK');
+      return null;
+    }
+
+    const payment = found.rows[0];
+    if (payment.status === 'paid') {
+      await client.query('COMMIT');
+      return { wallet: true, alreadyPaid: true };
+    }
+
+    const remote = await request(
+      'GET', `${API}/v2/cob/${encodeURIComponent(txid)}`,
+      null, await getToken()
+    );
+
+    if (remote.status !== 'CONCLUIDA') {
+      await client.query('ROLLBACK');
+      return { wallet: true, ignored: true };
+    }
+
+    if (Number(remote.valor?.original) !== Number(payment.amount)) {
+      throw new Error('Valor EfÌ diferente da cobranÁa Wallet.');
+    }
+
+    const gross = Number(payment.amount);
+    const platformFee = Math.round(gross * 0.002 * 100) / 100;
+    const net = Math.round((gross - platformFee) * 100) / 100;
+    const e2e = remote.pix?.[0]?.endToEndId || endToEndId || null;
+
+    await client.query(`
+      UPDATE wallet_pix_charges
+      SET status='paid', end_to_end_id=COALESCE($2,end_to_end_id),
+          paid_at=COALESCE(paid_at,NOW()), updated_at=NOW()
+      WHERE id=$1
+    `, [payment.id, e2e]);
+
+    await client.query(`
+      INSERT INTO wallet_sales
+        (reseller_id, product_id, buyer_phone, product_code,
+         gross_amount, efi_fee, platform_fee, net_amount,
+         pix_charge_id, efi_fee_confirmed)
+      VALUES ($1,$2,$3,$4,$5,0,$6,$7,$8,FALSE)
+      ON CONFLICT (pix_charge_id) WHERE pix_charge_id IS NOT NULL
+      DO NOTHING
+    `, [
+      payment.reseller_id, payment.product_id,
+      payment.customer_phone, payment.product_code,
+      gross, platformFee, net, payment.id
+    ]);
+
+    await client.query('COMMIT');
+    return { wallet: true, success: true };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function processWebhook(req) {
   if (!validHmac(req.query?.hmac)) {
     const error = new Error("HMAC inv√£√°lido.");
@@ -368,7 +443,8 @@ async function processWebhook(req) {
 
   for (const item of pix) {
     if (!item?.txid) continue;
-    results.push(await confirmPayment(item.txid, item.endToEndId));
+    const walletResult = await confirmWalletPayment(item.txid, item.endToEndId);
+    results.push(walletResult || await confirmPayment(item.txid, item.endToEndId));
   }
 
   return { success: true, processed: results.length, results };
