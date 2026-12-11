@@ -86,6 +86,7 @@ if (dashboardScreen) {
 
     try {
       await loadUpdateReports();
+      await loadWalletWithdrawals();
     } catch (error) {
       console.error("[ADMIN DASHBOARD]", error);
       alert("Erro ao carregar o painel: " + error.message);
@@ -854,4 +855,102 @@ if (refreshUpdateReportsButton) {
     "click",
     loadUpdateReports
   );
+}
+
+
+// ==========================================
+// SAQUES DA CARTEIRA DOS REVENDEDORES
+// ==========================================
+
+async function loadWalletWithdrawals() {
+  const list = document.getElementById("wallet-withdrawals-list");
+  const message = document.getElementById("wallet-withdrawals-message");
+  if (!list || !message) return;
+
+  list.innerHTML = "";
+  message.textContent = "Consultando saques pendentes...";
+
+  const money = value => Number(value || 0).toLocaleString("pt-BR", {
+    style: "currency", currency: "BRL"
+  });
+
+  try {
+    const result = await api("wallet_withdrawals_list");
+    const withdrawals = Array.isArray(result.withdrawals)
+      ? result.withdrawals : [];
+
+    if (!withdrawals.length) {
+      message.textContent = "Nenhuma solicita\u00e7\u00e3o de saque pendente.";
+      return;
+    }
+
+    message.textContent = `${withdrawals.length} saque(s) aguardando pagamento.`;
+
+    for (const item of withdrawals) {
+      const card = document.createElement("article");
+      card.className = "device-card";
+
+      const title = document.createElement("h3");
+      title.textContent = item.username || "Revendedor";
+
+      const details = document.createElement("p");
+      details.textContent =
+        `Solicitado: ${money(item.amount)} | ${formatDate(item.requested_at)}`;
+
+      const fees = document.createElement("p");
+      fees.textContent =
+        `Taxa plataforma (0,20%): ${money(item.platform_fee)} | Taxa Ef\u00ed configurada (1,19%): ${money(item.efi_fee)}`;
+
+      const net = document.createElement("p");
+      net.style.color = "#19e68c";
+      net.style.fontWeight = "900";
+      net.textContent = `VALOR L\u00cdQUIDO PARA ENVIAR: ${money(item.net_payout)}`;
+
+      const holder = document.createElement("p");
+      holder.textContent = `Titular Pix: ${item.pix_holder || "N\u00e3o informado"}`;
+
+      const pix = document.createElement("p");
+      pix.style.overflowWrap = "anywhere";
+      pix.textContent = `Chave Pix: ${item.pix_key || "N\u00e3o informada"}`;
+
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "primary-button";
+      button.style.marginTop = "12px";
+      button.textContent = "CONFIRMAR PIX ENVIADO E VALIDAR";
+
+      button.addEventListener("click", async () => {
+        const confirmed = confirm(
+          `Confirma que o Pix de ${money(item.net_payout)} foi enviado para esta chave?\n\n` +
+          `O valor bruto de ${money(item.amount)} ser\u00e1 baixado da carteira do revendedor.`
+        );
+        if (!confirmed) return;
+
+        button.disabled = true;
+        button.textContent = "VALIDANDO...";
+
+        try {
+          await api("wallet_withdrawal_mark_paid", "POST", { id: item.id });
+          alert("Saque validado. O saldo reservado foi baixado.");
+          await loadWalletWithdrawals();
+        } catch (error) {
+          alert(error.message);
+          button.disabled = false;
+          button.textContent = "CONFIRMAR PIX ENVIADO E VALIDAR";
+        }
+      });
+
+      card.append(title, details, fees, net, holder, pix, button);
+      list.appendChild(card);
+    }
+  } catch (error) {
+    message.textContent = "Erro ao carregar saques: " + error.message;
+  }
+}
+
+const refreshWalletWithdrawalsButton =
+  document.getElementById("refresh-wallet-withdrawals");
+
+if (refreshWalletWithdrawalsButton) {
+  refreshWalletWithdrawalsButton.addEventListener("click", loadWalletWithdrawals);
 }

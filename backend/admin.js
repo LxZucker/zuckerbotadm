@@ -1101,6 +1101,79 @@ module.exports = async (req, res) => {
       return res.status(200).json({ success: true, claimed });
     }
 
+    if (action === "wallet_withdrawals_list" && req.method === "GET") {
+      const result = await db.query(`
+        SELECT w.id, w.user_id, w.amount, w.pix_holder, w.status,
+               w.requested_at, w.pix_key_ciphertext, w.pix_key_iv,
+               w.pix_key_tag, a.username
+        FROM wallet_withdrawals w
+        LEFT JOIN accounts a ON a.id = w.user_id
+        WHERE w.status = 'pending'
+        ORDER BY w.requested_at ASC
+      `);
+
+      const key = String(process.env.WALLET_PIX_ENCRYPTION_KEY || "");
+      if (!/^[a-fA-F0-9]{64}$/.test(key)) {
+        throw new Error("Wallet encryption key is not configured.");
+      }
+
+      const withdrawals = result.rows.map(row => {
+        if (!row.pix_key_ciphertext || !row.pix_key_iv || !row.pix_key_tag) {
+          throw new Error("Incomplete Pix data for withdrawal " + row.id);
+        }
+        const decipher = crypto.createDecipheriv(
+          "aes-256-gcm", Buffer.from(key, "hex"),
+          Buffer.from(row.pix_key_iv, "base64")
+        );
+        decipher.setAuthTag(Buffer.from(row.pix_key_tag, "base64"));
+        const pixKey = Buffer.concat([
+          decipher.update(Buffer.from(row.pix_key_ciphertext, "base64")),
+          decipher.final()
+        ]).toString("utf8");
+
+        const grossCents = Math.round(Number(row.amount) * 100);
+        const platformFeeCents = Math.round(grossCents * 0.002);
+        const efiFeeCents = Math.round(grossCents * 0.0119);
+        const netCents = Math.max(0, grossCents - platformFeeCents - efiFeeCents);
+
+        return {
+          id: row.id, user_id: row.user_id,
+          username: row.username || "Unknown account",
+          amount: grossCents / 100,
+          platform_fee: platformFeeCents / 100,
+          efi_fee: efiFeeCents / 100,
+          net_payout: netCents / 100,
+          pix_holder: row.pix_holder,
+          pix_key: pixKey, requested_at: row.requested_at
+        };
+      });
+
+      return res.status(200).json({ success: true, withdrawals });
+    }
+
+    if (action === "wallet_withdrawal_mark_paid" && req.method === "POST") {
+      const id = String(req.body?.id || "");
+      if (!/^[0-9a-f-]{36}$/i.test(id)) {
+        return res.status(400).json({ error: "Invalid withdrawal ID." });
+      }
+
+      const result = await db.query(`
+        UPDATE wallet_withdrawals
+        SET status = 'paid', paid_at = NOW(),
+            paid_by = $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'pending'
+        RETURNING id
+      `, [id, session.user]);
+
+      if (!result.rowCount) {
+        return res.status(409).json({
+          error: "Withdrawal is no longer pending or was already validated."
+        });
+      }
+
+      return res.status(200).json({ success: true, id });
+    }
+
     return res.status(404).json({
       error: "Operação não encontrada.",
       receivedAction: action || null,
