@@ -9,7 +9,7 @@
   <style>
     *{box-sizing:border-box}
     body{margin:0;background:radial-gradient(ellipse at top,rgba(25,230,140,.10),transparent 55%),#080808;color:#f5f5f5}
-    .container{width:min(100% - 24px,900px);margin:auto;padding:18px 0 45px}
+    .container{width:min(100% - 24px,760px);margin:auto;padding:18px 0 45px}
     .dashboard{display:flex;flex-direction:column;gap:22px}
     .topbar,.panel-card{background:#111;border:1px solid rgba(255,255,255,.09);border-radius:15px;padding:18px}
     .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -24,9 +24,10 @@
     .section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
     h2{font-size:19px;margin:0}
     .devices-list{display:grid;gap:12px}
-    .device-card{padding:17px;background:#090909;border:1px solid #303030;border-radius:12px;overflow-wrap:anywhere}
+    .device-card{max-width:680px;margin:0 auto;width:100%;padding:13px;background:#090909;border:1px solid #303030;border-radius:12px;overflow-wrap:anywhere}
     .device-card h3{margin:0 0 12px;font-size:16px}
     .device-card p{color:#aaa;font-size:12px;line-height:1.6;margin:7px 0}
+    .copy-pix-button{margin-top:8px;padding:10px 13px;background:#202820;color:#19e68c;border:1px solid #19e68c;border-radius:8px;font-size:10px;font-weight:900;cursor:pointer}
     .primary-button{width:100%;margin-top:12px;padding:14px;color:white;background:linear-gradient(100deg,#13bd75,#087b4b);border:0;border-radius:10px;font-size:11px;font-weight:900;letter-spacing:1px;cursor:pointer}
     button:disabled{opacity:.55;cursor:not-allowed}
     #wallet-withdrawals-message{font-size:12px;color:#aaa;line-height:1.6}

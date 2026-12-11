@@ -904,6 +904,11 @@ async function loadWalletWithdrawals() {
       const net = document.createElement("p");
       net.style.color = "#19e68c";
       net.style.fontWeight = "900";
+      net.style.fontSize = "17px";
+      net.style.background = "rgba(25,230,140,.09)";
+      net.style.padding = "13px";
+      net.style.borderRadius = "9px";
+      net.style.border = "1px solid rgba(25,230,140,.25)";
       net.textContent = `VALOR L\u00cdQUIDO PARA ENVIAR: ${money(item.net_payout)}`;
 
       const holder = document.createElement("p");
@@ -912,6 +917,19 @@ async function loadWalletWithdrawals() {
       const pix = document.createElement("p");
       pix.style.overflowWrap = "anywhere";
       pix.textContent = `Chave Pix: ${item.pix_key || "N\u00e3o informada"}`;
+      const copyPix = document.createElement("button");
+      copyPix.type = "button";
+      copyPix.className = "copy-pix-button";
+      copyPix.textContent = "COPIAR CHAVE PIX";
+      copyPix.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(item.pix_key || "");
+          copyPix.textContent = "CHAVE COPIADA!";
+          setTimeout(() => copyPix.textContent = "COPIAR CHAVE PIX", 1800);
+        } catch (error) {
+          alert("Não foi possível copiar a chave Pix.");
+        }
+      });
 
       const button = document.createElement("button");
       button.type = "button";
@@ -940,7 +958,7 @@ async function loadWalletWithdrawals() {
         }
       });
 
-      card.append(title, details, fees, net, holder, pix, button);
+      card.append(title, details, fees, net, holder, pix, copyPix, button);
       list.appendChild(card);
     }
   } catch (error) {
